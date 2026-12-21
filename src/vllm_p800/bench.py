@@ -12,8 +12,12 @@ from __future__ import annotations
 
 import argparse
 import asyncio
+import csv
 import json
+import re
 import statistics
+import subprocess
+import threading
 import time
 from dataclasses import asdict, dataclass, field
 
@@ -38,13 +42,89 @@ class RequestResult:
         return (self.e2e - self.ttft) / (self.output_tokens - 1)
 
 
-def build_prompt(tokenizer, input_len: int) -> str:
-    """Return a prompt that tokenizes to exactly ``input_len`` tokens."""
+def build_prompt(tokenizer, input_len: int, salt: str = "") -> str:
+    """Return a prompt that tokenizes to exactly ``input_len`` tokens.
+
+    ``salt`` replaces the leading tokens so each request has a distinct
+    prefix. Without it vLLM's prefix cache answers repeated prompts from the
+    KV cache, and TTFT measures a cache hit rather than a prefill.
+    """
     text = FILLER
     while len(tokenizer(text)["input_ids"]) < input_len:
         text += FILLER
     ids = tokenizer(text)["input_ids"][:input_len]
+    if salt:
+        head = tokenizer(salt, add_special_tokens=False)["input_ids"][:16]
+        ids = head + ids[len(head) :]
     return tokenizer.decode(ids)
+
+
+XPU_ROW_RE = re.compile(
+    r"(?P<temp>\d+)C.*?(?P<power>\d+)W\s*/\s*(?P<cap>\d+)W.*?"
+    r"(?P<mem>\d+)MiB\s*/\s*(?P<mem_total>\d+)MiB.*?(?P<util>\d+)%"
+)
+
+
+class XpuSampler:
+    """Record xpu-smi samples (temperature, power, memory, utilisation) to CSV."""
+
+    COLUMNS = [
+        "ts",
+        "temp_c",
+        "power_w",
+        "power_cap_w",
+        "mem_mib",
+        "mem_total_mib",
+        "util_pct",
+    ]
+
+    def __init__(self, path: str, interval: float = 1.0) -> None:
+        self.path = path
+        self.interval = interval
+        self._proc: subprocess.Popen | None = None
+        self._thread: threading.Thread | None = None
+        self._fh = None
+
+    def __enter__(self) -> "XpuSampler":
+        self._fh = open(self.path, "w", newline="", encoding="utf-8")
+        writer = csv.writer(self._fh)
+        writer.writerow(self.COLUMNS)
+        self._proc = subprocess.Popen(
+            ["xpu-smi", "-l", str(int(self.interval))],
+            stdout=subprocess.PIPE,
+            text=True,
+        )
+        self._thread = threading.Thread(target=self._pump, args=(writer,), daemon=True)
+        self._thread.start()
+        return self
+
+    def _pump(self, writer) -> None:
+        assert self._proc is not None and self._proc.stdout is not None
+        for line in self._proc.stdout:
+            match = XPU_ROW_RE.search(line)
+            if not match:
+                continue
+            writer.writerow(
+                [
+                    time.strftime("%Y-%m-%dT%H:%M:%S%z"),
+                    match["temp"],
+                    match["power"],
+                    match["cap"],
+                    match["mem"],
+                    match["mem_total"],
+                    match["util"],
+                ]
+            )
+            self._fh.flush()
+
+    def __exit__(self, *exc_info) -> bool:
+        if self._proc is not None:
+            self._proc.terminate()
+        if self._thread is not None:
+            self._thread.join(timeout=5)
+        if self._fh is not None:
+            self._fh.close()
+        return False
 
 
 async def one_request(
@@ -95,7 +175,7 @@ async def one_request(
 async def run_level(
     base_url: str,
     model: str,
-    prompt: str,
+    prompts: list[str],
     max_tokens: int,
     concurrency: int,
     num_requests: int,
@@ -109,15 +189,17 @@ async def run_level(
 
     async with aiohttp.ClientSession() as session:
 
-        async def guarded() -> RequestResult:
+        async def guarded(prompt: str) -> RequestResult:
             async with semaphore:
                 return await one_request(session, url, model, prompt, max_tokens, timeout)
 
-        for _ in range(warmup):
-            await guarded()
+        for i in range(warmup):
+            await guarded(prompts[i % len(prompts)])
 
         started = time.perf_counter()
-        results = await asyncio.gather(*(guarded() for _ in range(num_requests)))
+        results = await asyncio.gather(
+            *(guarded(prompts[(warmup + i) % len(prompts)]) for i in range(num_requests))
+        )
         wall = time.perf_counter() - started
 
     return summarize(concurrency, results, wall)
@@ -191,31 +273,51 @@ def main(argv: list[str] | None = None) -> int:
     parser.add_argument("--warmup", type=int, default=2)
     parser.add_argument("--timeout", type=float, default=600.0)
     parser.add_argument("--out", help="write the raw results to this JSON file")
+    parser.add_argument(
+        "--unique-prompts",
+        action="store_true",
+        help="give every request a distinct prefix so prefix caching cannot hide prefill cost",
+    )
+    parser.add_argument("--xpu-sample", help="record xpu-smi samples to this CSV file")
     parser.add_argument("--note", default="", help="free-form test conditions")
     args = parser.parse_args(argv)
 
     from transformers import AutoTokenizer
 
     tokenizer = AutoTokenizer.from_pretrained(args.tokenizer or args.model)
-    prompt = build_prompt(tokenizer, args.input_len)
-    actual_input_len = len(tokenizer(prompt)["input_ids"])
+    total = args.num_requests + args.warmup
+    if args.unique_prompts:
+        prompts = [
+            build_prompt(tokenizer, args.input_len, salt=f"request {i}: ")
+            for i in range(total)
+        ]
+    else:
+        prompts = [build_prompt(tokenizer, args.input_len)] * total
+    actual_input_len = len(tokenizer(prompts[-1])["input_ids"])
 
     levels = []
-    for concurrency in [int(c) for c in args.concurrency.split(",") if c.strip()]:
-        print(f"[bench] concurrency={concurrency} ...", flush=True)
-        level = asyncio.run(
-            run_level(
-                args.base_url,
-                args.model,
-                prompt,
-                args.output_len,
-                concurrency,
-                args.num_requests,
-                args.warmup,
-                args.timeout,
+    sampler = XpuSampler(args.xpu_sample) if args.xpu_sample else None
+    if sampler:
+        sampler.__enter__()
+    try:
+        for concurrency in [int(c) for c in args.concurrency.split(",") if c.strip()]:
+            print(f"[bench] concurrency={concurrency} ...", flush=True)
+            level = asyncio.run(
+                run_level(
+                    args.base_url,
+                    args.model,
+                    prompts,
+                    args.output_len,
+                    concurrency,
+                    args.num_requests,
+                    args.warmup,
+                    args.timeout,
+                )
             )
-        )
-        levels.append(level)
+            levels.append(level)
+    finally:
+        if sampler:
+            sampler.__exit__(None, None, None)
 
     print()
     print_table(levels)
@@ -229,6 +331,8 @@ def main(argv: list[str] | None = None) -> int:
         "output_len": args.output_len,
         "num_requests": args.num_requests,
         "warmup": args.warmup,
+        "unique_prompts": args.unique_prompts,
+        "xpu_samples": args.xpu_sample,
         "note": args.note,
         "levels": levels,
     }

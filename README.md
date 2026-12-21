@@ -130,37 +130,68 @@ VLLM_P800_DISABLE_AUTOSTART=1 python -m build --wheel --no-isolation
 
 以下数据由 `vllm-p800 bench` 采集，原始结果见 [`benchmarks/`](benchmarks)。
 
-测试条件：昆仑芯 P800 OAM（96 GiB，驱动 515.58 / XPU-RT 10.2）、Python 3.10.12、torch 2.9.0、vLLM 0.25.1、vllm-kunlun 0.25.1.dev0、bfloat16、TP=1、`--max-model-len 8192`、`--gpu-memory-utilization 0.4`、V1 模型运行器。
+测试条件：昆仑芯 P800 OAM（96 GiB，驱动 515.58 / XPU-RT 10.2）、Python 3.10.12、torch 2.9.0、vLLM 0.25.1、vllm-kunlun 0.25.1.dev0、float16、TP=1、`--max-model-len 8192`、`--block-size 128`、`--gpu-memory-utilization 0.4`、V1 模型运行器。prompt 由模型 tokenizer 构造为精确长度，每个请求使用不同前缀（`--unique-prompts`），因此不享受 prefix cache 命中。
 
-Qwen3-8B，输入 1024 / 输出 256，每档 24 个请求：
+Qwen3-8B，输入 1024 / 输出 256，每档 64 个请求：
 
 | 并发 | 输出吞吐 (tok/s) | TTFT p50 (s) | TTFT p99 (s) | TPOT p50 (s) | E2E p50 (s) |
 | ---: | ---: | ---: | ---: | ---: | ---: |
-| 1 | 28.2 | 0.064 | 0.066 | 0.0353 | 9.07 |
-| 2 | 54.4 | 0.091 | 0.111 | 0.0365 | 9.41 |
-| 4 | 105.3 | 0.107 | 0.117 | 0.0377 | 9.71 |
-| 8 | 195.3 | 0.120 | 0.132 | 0.0406 | 10.49 |
-| 16 | 275.1 | 0.160 | 0.161 | 0.0459 | 11.86 |
+| 1 | 92.4 | 0.072 | 0.076 | 0.0105 | 2.76 |
+| 2 | 180.6 | 0.030 | 0.033 | 0.0110 | 2.83 |
+| 4 | 351.9 | 0.040 | 0.044 | 0.0112 | 2.90 |
+| 8 | 669.1 | 0.045 | 0.057 | 0.0118 | 3.06 |
+| 16 | 1214.7 | 0.050 | 0.072 | 0.0130 | 3.37 |
+| 32 | 1993.9 | 0.114 | 0.340 | 0.0153 | 4.01 |
+| 64 | 3173.4 | 0.216 | 0.273 | 0.0192 | 5.12 |
 
 Qwen3-8B，输入 4096 / 输出 128，每档 16 个请求：
 
 | 并发 | 输出吞吐 (tok/s) | TTFT p50 (s) | TTFT p99 (s) | TPOT p50 (s) | E2E p50 (s) |
 | ---: | ---: | ---: | ---: | ---: | ---: |
-| 1 | 26.3 | 0.078 | 0.084 | 0.0377 | 4.87 |
-| 4 | 87.9 | 0.139 | 0.155 | 0.0448 | 5.82 |
-| 8 | 142.5 | 0.191 | 0.246 | 0.0550 | 7.18 |
+| 1 | 77.1 | 0.208 | 1.350 | 0.0108 | 1.58 |
+| 4 | 321.0 | 0.049 | 0.063 | 0.0122 | 1.59 |
+| 8 | 562.6 | 0.060 | 0.090 | 0.0138 | 1.80 |
+| 16 | 911.4 | 0.111 | 0.162 | 0.0166 | 2.21 |
+
+压测期间 `xpu-smi` 采样（404 个样本，见 [`benchmarks/xpu-in1024-fp16-bs128.csv`](benchmarks)）：XPU 利用率均值 95.1%、峰值 100%，功耗均值 254 W（上限 400 W），温度最高 54 °C。
 
 复现方式：
 
 ```bash
 vllm-p800 serve --model /models/Qwen3-8B --served-model-name qwen3-8b \
-  --dtype bfloat16 --max-model-len 8192 --gpu-memory-utilization 0.4
+  --dtype float16 --max-model-len 8192 --block-size 128 --gpu-memory-utilization 0.4
 
 vllm-p800 bench --model qwen3-8b --tokenizer /models/Qwen3-8B \
-  --input-len 1024 --output-len 256 --concurrency 1,2,4,8,16 --num-requests 24
+  --input-len 1024 --output-len 256 --concurrency 1,2,4,8,16,32,64 \
+  --num-requests 64 --unique-prompts
 ```
 
 `bench` 使用模型自身的 tokenizer 构造精确长度的 prompt，并以流式请求测量首 token 延迟、逐 token 间隔与端到端延迟。
+
+### 调优结论
+
+同一场景（输入 1024 / 输出 256，16 并发，每档 16 个请求，unique prompts）下的对照结果：
+
+| 配置 | 输出吞吐 (tok/s) | 说明 |
+| --- | ---: | --- |
+| bfloat16，block size 16（插件默认） | 345.9 | 基线 |
+| float16，block size 16 | 955.1 | dtype 收益约 2.8× |
+| float16，block size 64 | 1212.1 | |
+| float16，block size 128 | 1203.8 | 推荐值 |
+| float16，block size 256 | 1214.1 | 与 64/128 差异在噪声内 |
+| float16，block size 128，`--async-scheduling` | 1213.1 | 无收益 |
+| float16，block size 128，`--max-num-batched-tokens 16384` | 1207.6 | 无收益 |
+| float16，block size 128，`--no-enable-prefix-caching` | 973.3 | TTFT p50 由 0.064 s 升至 0.742 s |
+| float16，block size 16，`--enforce-eager` | 460.1 | 关闭 CUDA Graph，损失约 2.1× |
+
+据此，推荐配置为 `--dtype float16 --block-size 128`，并保持 CUDA Graph 与 prefix caching 开启。插件在启用 CUDA Graph 时会把 `compilation_config.backend` 固定为 `eager`（性能来自手写算子与分段图重放，而非编译器），不要用 `--enforce-eager` 覆盖。
+
+已验证不可用的选项：
+
+- Inductor 后端（`--compilation-config '{"mode":3,"cudagraph_mode":0,"backend":"inductor"}'`）：启动失败，`BackendCompilerFailed: Cannot access data pointer of Tensor`。
+- fp8 KV cache（`--kv-cache-dtype fp8_e4m3`）：`kunlun_ops.reshape_and_cache_flash` 不支持该 dtype。
+
+吞吐对每档请求数敏感（16 并发下，16 个请求测得 1203.8 tok/s，64 个请求测得 1214.7 tok/s；bfloat16 基线在 24 与 16 个请求下分别为 275.1 与 345.9 tok/s），对比不同来源的数据时需固定请求数。
 
 ## 已知限制
 

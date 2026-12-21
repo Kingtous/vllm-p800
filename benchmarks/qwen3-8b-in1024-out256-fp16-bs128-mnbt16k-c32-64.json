@@ -1,0 +1,79 @@
+{
+  "measured_at": "2026-12-21T20:06:20+0800",
+  "base_url": "http://127.0.0.1:8362",
+  "model": "qwen3-8b",
+  "tokenizer": "/root/models/Qwen3-8B",
+  "input_len": 1024,
+  "output_len": 256,
+  "num_requests": 64,
+  "warmup": 2,
+  "unique_prompts": true,
+  "xpu_samples": null,
+  "note": "float16, block-size 128, max-num-batched-tokens 16384, unique prompts, TP=1, gpu-memory-utilization 0.4, high concurrency",
+  "levels": [
+    {
+      "concurrency": 32,
+      "requests": 64,
+      "wall_seconds": 10.75734018906951,
+      "output_tokens": 16384,
+      "output_tokens_per_second": 1523.0530700003071,
+      "requests_per_second": 5.9494260546887,
+      "ttft_seconds": {
+        "mean": 0.9534171082195826,
+        "median": 1.171359155792743,
+        "p90": 1.6234082328155637,
+        "p99": 1.6238053841516376
+      },
+      "tpot_seconds": {
+        "mean": 0.017327202134309154,
+        "median": 0.01732426841067625,
+        "p90": 0.019612266525041822,
+        "p99": 0.019614292235643257
+      },
+      "e2e_seconds": {
+        "mean": 5.371853652468417,
+        "median": 5.376753678545356,
+        "p90": 5.664527527056634,
+        "p99": 5.664882278069854
+      },
+      "itl_seconds": {
+        "mean": 0.017327125447713223,
+        "median": 0.015486112795770168,
+        "p90": 0.015837338753044605,
+        "p99": 0.018010414205491543
+      }
+    },
+    {
+      "concurrency": 64,
+      "requests": 64,
+      "wall_seconds": 5.624950101599097,
+      "output_tokens": 16384,
+      "output_tokens_per_second": 2912.736949496183,
+      "requests_per_second": 11.377878708969465,
+      "ttft_seconds": {
+        "mean": 0.4807543622737285,
+        "median": 0.4679918787442148,
+        "p90": 0.642006236128509,
+        "p99": 0.6426789695397019
+      },
+      "tpot_seconds": {
+        "mean": 0.019322334516076737,
+        "median": 0.01934177373152445,
+        "p90": 0.019386914744973182,
+        "p99": 0.019423664244366628
+      },
+      "e2e_seconds": {
+        "mean": 5.407949663873296,
+        "median": 5.380145851522684,
+        "p90": 5.58506984077394,
+        "p99": 5.5861269338056445
+      },
+      "itl_seconds": {
+        "mean": 0.01932224958801788,
+        "median": 0.019584189169108868,
+        "p90": 0.02024206705391407,
+        "p99": 0.024056879803538322
+      }
+    }
+  ]
+}
