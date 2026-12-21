@@ -186,12 +186,24 @@ vllm-p800 bench --model qwen3-8b --tokenizer /models/Qwen3-8B \
 
 据此，推荐配置为 `--dtype float16 --block-size 128`，并保持 CUDA Graph 与 prefix caching 开启。插件在启用 CUDA Graph 时会把 `compilation_config.backend` 固定为 `eager`（性能来自手写算子与分段图重放，而非编译器），不要用 `--enforce-eager` 覆盖。
 
+### 显存与 KV 容量
+
+`--gpu-memory-utilization` 决定 KV cache 容量，只有当并发请求的总 token 数超过容量时才会成为瓶颈。输入 1024 / 输出 256、每档 64 个请求时，0.4 与 0.85 的吞吐基本一致（64 并发分别为 3173.4 与 2965.0 tok/s）；输入 4096 / 输出 128、每档 48 个请求时差距显著：
+
+| 并发 | 0.4（KV 132,096 tokens） | 0.85（KV 446,720 tokens） |
+| ---: | ---: | ---: |
+| 16 | 346.8 tok/s，TTFT p50 1.470 s | 929.0 tok/s，TTFT p50 0.074 s |
+| 32 | 372.4 tok/s，TTFT p50 2.516 s | 1174.9 tok/s，TTFT p50 0.121 s |
+| 48 | 368.5 tok/s，TTFT p50 6.395 s | 1534.9 tok/s，TTFT p50 0.317 s |
+
+0.4 下吞吐在约 370 tok/s 处饱和、TTFT 随并发线性上升，是 KV 耗尽后反复抢占重算的结果；0.85 下 8192 tokens 请求的最大并发由 16.1× 提升到 54.5×。长上下文或高并发场景应把该值调高。
+
 已验证不可用的选项：
 
 - Inductor 后端（`--compilation-config '{"mode":3,"cudagraph_mode":0,"backend":"inductor"}'`）：启动失败，`BackendCompilerFailed: Cannot access data pointer of Tensor`。
 - fp8 KV cache（`--kv-cache-dtype fp8_e4m3`）：`kunlun_ops.reshape_and_cache_flash` 不支持该 dtype。
 
-吞吐对每档请求数敏感（16 并发下，16 个请求测得 1203.8 tok/s，64 个请求测得 1214.7 tok/s；bfloat16 基线在 24 与 16 个请求下分别为 275.1 与 345.9 tok/s），对比不同来源的数据时需固定请求数。
+吞吐对每档请求数敏感（16 并发下，16 个请求测得 1203.8 tok/s，64 个请求测得 1214.7 tok/s；bfloat16 基线在 24 与 16 个请求下分别为 275.1 与 345.9 tok/s），对比不同来源的数据时需固定请求数。服务刚启动后的第一个并发档位会受冷启动影响（输入 4096 时首次测得 404.3 tok/s，复测 883.2 tok/s），正式数据应复测取稳定值。
 
 ## 已知限制
 
