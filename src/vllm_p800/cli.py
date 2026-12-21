@@ -13,11 +13,13 @@ commands:
   doctor              report what is installed and what is missing
   env                 print the environment vllm-p800 applies
   serve [vllm args]   run `python -m vllm.entrypoints.openai.api_server`
+  bench [bench args]  measure TTFT/TPOT/throughput against a running server
   --version           print the vllm-p800 version
 
 examples:
   vllm-p800 install
   vllm-p800 serve --model /models/Qwen2.5-0.5B-Instruct --port 8356
+  vllm-p800 bench --model qwen-test --concurrency 1,4,8
 """
 
 
@@ -109,6 +111,12 @@ def cmd_serve(args: list[str]) -> int:
     )
 
 
+def cmd_bench(args: list[str]) -> int:
+    from . import bench
+
+    return bench.main(args)
+
+
 def main(argv: list[str] | None = None) -> int:
     argv = list(sys.argv[1:] if argv is None else argv)
     if not argv or argv[0] in ("-h", "--help", "help"):
@@ -125,6 +133,7 @@ def main(argv: list[str] | None = None) -> int:
         "doctor": cmd_doctor,
         "env": cmd_env,
         "serve": cmd_serve,
+        "bench": cmd_bench,
     }
     handler = handlers.get(cmd)
     if handler is None:

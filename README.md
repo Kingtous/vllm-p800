@@ -111,6 +111,7 @@ vllm-p800 install [--force]   # 安装或刷新运行栈
 vllm-p800 doctor              # 检查各组件状态
 vllm-p800 env                 # 打印将应用的环境变量
 vllm-p800 serve [vllm 参数]    # 启动 OpenAI 兼容 API 服务
+vllm-p800 bench [bench 参数]   # 对运行中的服务测 TTFT / TPOT / 吞吐
 ```
 
 | 环境变量 | 作用 |
@@ -124,6 +125,42 @@ vllm-p800 serve [vllm 参数]    # 启动 OpenAI 兼容 API 服务
 ```bash
 VLLM_P800_DISABLE_AUTOSTART=1 python -m build --wheel --no-isolation
 ```
+
+## 性能参考
+
+以下数据由 `vllm-p800 bench` 采集，原始结果见 [`benchmarks/`](benchmarks)。
+
+测试条件：昆仑芯 P800 OAM（96 GiB，驱动 515.58 / XPU-RT 10.2）、Python 3.10.12、torch 2.9.0、vLLM 0.25.1、vllm-kunlun 0.25.1.dev0、bfloat16、TP=1、`--max-model-len 8192`、`--gpu-memory-utilization 0.4`、V1 模型运行器。
+
+Qwen3-8B，输入 1024 / 输出 256，每档 24 个请求：
+
+| 并发 | 输出吞吐 (tok/s) | TTFT p50 (s) | TTFT p99 (s) | TPOT p50 (s) | E2E p50 (s) |
+| ---: | ---: | ---: | ---: | ---: | ---: |
+| 1 | 28.2 | 0.064 | 0.066 | 0.0353 | 9.07 |
+| 2 | 54.4 | 0.091 | 0.111 | 0.0365 | 9.41 |
+| 4 | 105.3 | 0.107 | 0.117 | 0.0377 | 9.71 |
+| 8 | 195.3 | 0.120 | 0.132 | 0.0406 | 10.49 |
+| 16 | 275.1 | 0.160 | 0.161 | 0.0459 | 11.86 |
+
+Qwen3-8B，输入 4096 / 输出 128，每档 16 个请求：
+
+| 并发 | 输出吞吐 (tok/s) | TTFT p50 (s) | TTFT p99 (s) | TPOT p50 (s) | E2E p50 (s) |
+| ---: | ---: | ---: | ---: | ---: | ---: |
+| 1 | 26.3 | 0.078 | 0.084 | 0.0377 | 4.87 |
+| 4 | 87.9 | 0.139 | 0.155 | 0.0448 | 5.82 |
+| 8 | 142.5 | 0.191 | 0.246 | 0.0550 | 7.18 |
+
+复现方式：
+
+```bash
+vllm-p800 serve --model /models/Qwen3-8B --served-model-name qwen3-8b \
+  --dtype bfloat16 --max-model-len 8192 --gpu-memory-utilization 0.4
+
+vllm-p800 bench --model qwen3-8b --tokenizer /models/Qwen3-8B \
+  --input-len 1024 --output-len 256 --concurrency 1,2,4,8,16 --num-requests 24
+```
+
+`bench` 使用模型自身的 tokenizer 构造精确长度的 prompt，并以流式请求测量首 token 延迟、逐 token 间隔与端到端延迟。
 
 ## 已知限制
 
